@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import balanced_accuracy_score, f1_score, roc_auc_score
+from sklearn.metrics import balanced_accuracy_score, f1_score, roc_auc_score, roc_curve
 from sklearn.model_selection import RepeatedStratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -145,17 +145,20 @@ def load_or_create_splits(
     return Splits(test_idx, folds, ids)
 
 
-def metric_values(labels: np.ndarray, scores: np.ndarray) -> dict[str, float]:
+def metric_values(
+    labels: np.ndarray, scores: np.ndarray, threshold: float = 0.5
+) -> dict[str, float]:
     """Return AUC and thresholded classification metrics."""
     try:
         auc = float(roc_auc_score(labels, scores))
     except ValueError:
         auc = float("nan")
-    predictions = scores >= 0.5
+    predictions = scores >= threshold
     return {
         "auc": auc,
         "f1": float(f1_score(labels, predictions, zero_division=0)),
         "balanced_accuracy": float(balanced_accuracy_score(labels, predictions)),
+        "threshold": float(threshold),
     }
 
 
@@ -163,6 +166,13 @@ def mean_std(values: Iterable[float]) -> dict[str, float]:
     """Summarize finite fold metrics."""
     array = np.asarray(list(values), dtype=float)
     return {"mean": float(np.nanmean(array)), "std": float(np.nanstd(array))}
+
+def youden_threshold(labels: np.ndarray, scores: np.ndarray) -> float:
+    """Threshold maximising TPR - FPR. Fit on validation only."""
+    fpr, tpr, thr = roc_curve(labels, scores)
+    j = tpr - fpr
+    best = thr[np.argmax(j)]
+    return float(best) if np.isfinite(best) else 0.5   # roc_curve's first thr is +inf
 
 
 def run_logistic_regression(
@@ -185,11 +195,14 @@ def run_logistic_regression(
                 ]
             )
             model.fit(X[fold_train], y[fold_train])
+            val_scores = model.predict_proba(X[fold_val])[:, 1]
+            threshold = youden_threshold(y[fold_val], val_scores)
             fold_metrics.append({
-                **metric_values(y[fold_val], model.predict_proba(X[fold_val])[:, 1]),
+                **metric_values(y[fold_val], val_scores, threshold),
                 "test": metric_values(
                     y[splits.test_idx],
                     model.predict_proba(X[splits.test_idx])[:, 1],
+                    threshold,
                 ),
             })
         candidates.append({"C": float(c_value), "folds": fold_metrics})
@@ -317,11 +330,20 @@ def train_gcn_fold(
                 break
     if best_state is not None:
         model.load_state_dict(best_state)
-    return evaluate_gcn(model, val_loader, device), evaluate_gcn(model, test_loader, device), best_epoch
+    val_labels, val_scores = predict_gcn(model, val_loader, device)
+    test_labels, test_scores = predict_gcn(model, test_loader, device)
+    threshold = youden_threshold(val_labels, val_scores)
+    return (
+        metric_values(val_labels, val_scores, threshold),
+        metric_values(test_labels, test_scores, threshold),
+        best_epoch,
+    )
 
 
-def evaluate_gcn(model: DenseGCN, loader: DataLoader, device: torch.device) -> dict[str, float]:
-    """Evaluate a graph model and return AUC/F1."""
+def predict_gcn(
+    model: DenseGCN, loader: DataLoader, device: torch.device
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return labels and positive-class scores for a graph model."""
     model.eval()
     labels, scores = [], []
     with torch.no_grad():
@@ -329,7 +351,13 @@ def evaluate_gcn(model: DenseGCN, loader: DataLoader, device: torch.device) -> d
             logits = model(batch.to(device))
             labels.extend(batch.y.view(-1).cpu().numpy())
             scores.extend(torch.softmax(logits, dim=1)[:, 1].cpu().numpy())
-    return metric_values(np.asarray(labels), np.asarray(scores))
+    return np.asarray(labels), np.asarray(scores)
+
+
+def evaluate_gcn(model: DenseGCN, loader: DataLoader, device: torch.device) -> dict[str, float]:
+    """Evaluate a graph model and return AUC/F1."""
+    labels, scores = predict_gcn(model, loader, device)
+    return metric_values(labels, scores, youden_threshold(labels, scores))
 
 
 def config_grid(config_path: Path | None) -> list[dict[str, Any]]:
@@ -446,14 +474,14 @@ def check_alignment(dataset: BrainGraphDataset, vector_ids: Sequence[Any], vecto
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", type=str, default='Sex', help="task name for output directory: Sex ; FluidIntelligence")
-    parser.add_argument("--sparsity", choices=("'full_NodeID', full", "top1", "top10", "top30", "top30masked"), default='top0.1masked')
+    parser.add_argument("--task", type=str, default='FluidIntelligence', help="task name for output directory: Sex ; FluidIntelligence")
+    parser.add_argument("--sparsity", choices=("'full_NodeID', full", "top1", "top10", "top30", "top30masked"), default='top10masked')
     parser.add_argument("--data_dir", type=str,
                         default='/mnt/datafast/ines/DEPGNN/')
     parser.add_argument("--dataset_name", type=str,
-                        default='PearC_masked_EdgeW_PearC_Sp0.1_raw_Sex') #CogFluidComp_AgeAdj_class
+                        default='PearC_masked_EdgeW_PearC_Sp10_raw_CogFluidComp_AgeAdj_class') #CogFluidComp_AgeAdj_class
     parser.add_argument("--npz_path", type=str,
-                        default='/mnt/datafast/ines/DEPGNN/fc_upper_triangle_sp_topk_0.1_Male.npz') #10_CogFluidComp_AgeAdj_class
+                        default='/mnt/datafast/ines/DEPGNN/fc_upper_triangle_sp_topk_30_CogFluidComp_AgeAdj_class.npz') #10_CogFluidComp_AgeAdj_class
     parser.add_argument("--config", type=str, default='/home/isampaio/Desktop/Ines/DEPGNN/DEP-GNN/model_configs/baseline_gcn.yaml', help='model config files')
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--models", choices=("lr", "gcn", "both"), default="gcn")

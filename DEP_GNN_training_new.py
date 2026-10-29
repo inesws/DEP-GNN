@@ -261,12 +261,12 @@ def main():
  
     """############ DEP Sampler  ############"""
     parser.add_argument('--alpha', type=float, default=0.0, help='L1 on scores; 1e-5 already ~ the CE loss')
-    parser.add_argument('--beta', type=float, default=0.0, help='L2 on scores; 1e-3 would be ~50x the CE loss')
+    parser.add_argument('--beta', type=float, default=2e-5, help='L2 on scores; 1e-3 would be ~50x the CE loss')
     parser.add_argument('--DEP_lr', type=float, default=None)
     parser.add_argument('--curr_sp', type=float, default=0.0)
     parser.add_argument('--iter_step', type=int, default=5)
     parser.add_argument('--prune_sp', type=float, default=0.05)
-    parser.add_argument('--warmup_epochs', type=int, default=20) #20
+    parser.add_argument('--warmup_epochs', type=int, default=50) #20
     parser.add_argument('--max_sp', type=float, default=0.999)
     parser.add_argument('--delta', type=float, default=0.01, help='val-AUC tolerance; fix before running')
     parser.add_argument('--mask_node_features', action=argparse.BooleanOptionalAction, default=True,
@@ -280,7 +280,7 @@ def main():
                         help='C: new GCN from scratch with the DEP mask frozen (mask-quality control)')
  
     """############ Graph Dataset  ############"""
-    parser.add_argument('--dataset_name', type=str, default='PearC_EdgeW_PearC_Sp_fully_connected_raw_Sex',
+    parser.add_argument('--dataset_name', type=str, default='PearC_EdgeW_PearC_Sp_fully_connected_raw_Sex', #CogFluidComp_AgeAdj_class ; Sex
                         help='FC-row dataset, e.g. PearC_EdgeW_PearC_Sp_fully_connected_raw_Sex')
     parser.add_argument('--task', choices=('Sex', 'FluidIntelligence'), default='Sex')
     parser.add_argument('--data_dir', type=str, default='/mnt/datafast/ines/DEPGNN/')
@@ -298,7 +298,7 @@ def main():
     parser.add_argument(
         '--model_dir',
         type=str,
-        default='/home/isampaio/Desktop/Ines/DEPGNN/results/dep_gnn_training_new',
+        default='/home/isampaio/Desktop/Ines/DEPGNN/results/dep_gnn_training_new/warmpup_50_l2_2e-5',
         help='directory for run configuration, fold results, and checkpoints',
     )
  
