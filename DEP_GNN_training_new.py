@@ -260,8 +260,8 @@ def main():
     parser.add_argument('--clip_value', type=float, default=0.0)
  
     """############ DEP Sampler  ############"""
-    parser.add_argument('--alpha', type=float, default=0.0, help='L1 on scores; 1e-5 already ~ the CE loss')
-    parser.add_argument('--beta', type=float, default=2e-5, help='L2 on scores; 1e-3 would be ~50x the CE loss')
+    parser.add_argument('--alpha', type=float, default=1e-5, help='L1 on scores; 1e-5 already ~ the CE loss')
+    parser.add_argument('--beta', type=float, default=0.0, help='L2 on scores; 1e-3 would be ~50x the CE loss')
     parser.add_argument('--DEP_lr', type=float, default=None)
     parser.add_argument('--curr_sp', type=float, default=0.0)
     parser.add_argument('--iter_step', type=int, default=5)
@@ -298,7 +298,7 @@ def main():
     parser.add_argument(
         '--model_dir',
         type=str,
-        default='/home/isampaio/Desktop/Ines/DEPGNN/results/dep_gnn_training_new/warmpup_50_l2_2e-5',
+        default='/home/isampaio/Desktop/Ines/DEPGNN/results/dep_gnn_training_new/warmpup_50_l1_1e-5',
         help='directory for run configuration, fold results, and checkpoints',
     )
  

@@ -39,7 +39,7 @@ from utils.model_utils import read_yaml
 LOGGER = logging.getLogger("baselines")
 SPLIT_REPEATS = 2
 SPLIT_FOLDS = 5
-LR_GRID = tuple([10.0]) # tuple([0.01, 0.1, 1.0, 10.0]) #tuple(np.logspace(-4, 2, 7))
+LR_GRID = tuple([0.01, 0.1, 1.0, 10.0]) # tuple([0.01, 0.1, 1.0, 10.0]) #tuple(np.logspace(-4, 2, 7))
 
 
 @dataclass(frozen=True)
@@ -176,7 +176,7 @@ def youden_threshold(labels: np.ndarray, scores: np.ndarray) -> float:
 
 
 def run_logistic_regression(
-    X: np.ndarray, y: np.ndarray, splits: Splits
+    X: np.ndarray, y: np.ndarray, splits: Splits, lr_l1: bool = False
 ) -> dict[str, Any]:
     """Tune and evaluate a leakage-free standardized logistic regression."""
     LOGGER.info(
@@ -187,16 +187,35 @@ def run_logistic_regression(
     candidates: list[dict[str, Any]] = []
     for c_value in tqdm(LR_GRID, desc="LR hyperparameters", unit="C"):
         fold_metrics = []
+        selected_features_by_fold: list[list[int]] = []
+        selection_weights_by_fold: list[np.ndarray] = []
+        selection_masks_by_fold: list[np.ndarray] = []
         for fold_train, fold_val in splits.folds:
             model = Pipeline(
                 [
                     ("scaler", StandardScaler()),
-                    ("classifier", LogisticRegression(C=float(c_value), max_iter=2000, solver="liblinear")),
+                    (
+                        "classifier",
+                        LogisticRegression(
+                            C=float(c_value),
+                            max_iter=2000,
+                            penalty="l1" if lr_l1 else "l2",
+                            solver="liblinear",
+                        ),
+                    ),
                 ]
             )
             model.fit(X[fold_train], y[fold_train])
             val_scores = model.predict_proba(X[fold_val])[:, 1]
             threshold = youden_threshold(y[fold_val], val_scores)
+            if lr_l1:
+                coefficients = np.asarray(model.named_steps["classifier"].coef_).reshape(-1)
+                selection_mask = (coefficients != 0).astype(np.uint8)
+                selection_weights_by_fold.append(coefficients.copy())
+                selection_masks_by_fold.append(selection_mask)
+                selected_features_by_fold.append(
+                    np.flatnonzero(selection_mask).astype(int).tolist()
+                )
             fold_metrics.append({
                 **metric_values(y[fold_val], val_scores, threshold),
                 "test": metric_values(
@@ -205,7 +224,13 @@ def run_logistic_regression(
                     threshold,
                 ),
             })
-        candidates.append({"C": float(c_value), "folds": fold_metrics})
+        candidates.append({
+            "C": float(c_value),
+            "folds": fold_metrics,
+            "selected_features_by_fold": selected_features_by_fold,
+            "selection_weights_by_fold": selection_weights_by_fold,
+            "selection_masks_by_fold": selection_masks_by_fold,
+        })
         LOGGER.info(
             "LR C=%g: mean CV AUC=%.4f, F1=%.4f, balanced accuracy=%.4f",
             c_value,
@@ -229,8 +254,11 @@ def run_logistic_regression(
         test_metrics["balanced_accuracy"]["mean"],
         test_metrics["balanced_accuracy"]["std"],
     )
-    return {
-        "best_hyperparameters": {"C": best["C"]},
+    result: dict[str, Any] = {
+        "best_hyperparameters": {
+            "C": best["C"],
+            "penalty": "l1" if lr_l1 else "l2",
+        },
         "folds": best["folds"],
         "cv": {
             "auc": mean_std(m["auc"] for m in best["folds"]),
@@ -239,6 +267,24 @@ def run_logistic_regression(
         },
         "test": test_metrics,
     }
+    if lr_l1:
+        selected_features_by_fold = best["selected_features_by_fold"]
+        result["selection_artifacts"] = [
+            {"weights": weights, "mask": mask}
+            for weights, mask in zip(
+                best["selection_weights_by_fold"],
+                best["selection_masks_by_fold"],
+            )
+        ]
+        selected_feature_percentages = [
+            100.0 * len(features) / X.shape[1]
+            for features in selected_features_by_fold
+        ]
+        result["selected_feature_percentage"] = {
+            "by_fold": selected_feature_percentages,
+            **mean_std(selected_feature_percentages),
+        }
+    return result
 
 
 class DenseGCN(nn.Module):
@@ -475,25 +521,34 @@ def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", type=str, default='FluidIntelligence', help="task name for output directory: Sex ; FluidIntelligence")
-    parser.add_argument("--sparsity", choices=("'full_NodeID', full", "top1", "top10", "top30", "top30masked"), default='top10masked')
+    parser.add_argument("--sparsity", choices=("'full_NodeID', full", "top1", "top10", "top30", "top30masked"), default='full_l1_lr')
     parser.add_argument("--data_dir", type=str,
                         default='/mnt/datafast/ines/DEPGNN/')
     parser.add_argument("--dataset_name", type=str,
                         default='PearC_masked_EdgeW_PearC_Sp10_raw_CogFluidComp_AgeAdj_class') #CogFluidComp_AgeAdj_class
     parser.add_argument("--npz_path", type=str,
-                        default='/mnt/datafast/ines/DEPGNN/fc_upper_triangle_sp_topk_30_CogFluidComp_AgeAdj_class.npz') #10_CogFluidComp_AgeAdj_class
+                        default='/mnt/datafast/ines/DEPGNN/fc_upper_triangle_sp_fully_connected_CogFluidComp_AgeAdj_class.npz') #10_CogFluidComp_AgeAdj_class, fc_upper_triangle_sp_fully_connected_Male
     parser.add_argument("--config", type=str, default='/home/isampaio/Desktop/Ines/DEPGNN/DEP-GNN/model_configs/baseline_gcn.yaml', help='model config files')
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--models", choices=("lr", "gcn", "both"), default="gcn")
+    parser.add_argument("--models", choices=("lr", "gcn", "both"), default="lr")
+    parser.add_argument("--lr_l1", type=bool, default=True, help="use an L1-penalized logistic regression")
     parser.add_argument("--out_dir", default="results")
     return parser.parse_args()
 
 
 def save_results(results: dict[str, Any], output_dir: Path) -> None:
-    """Persist JSON and CSV results and verify both files were written."""
+    """Persist JSON, CSV, and per-fold L1 selection artifacts."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    lr_results = results.get("lr", {})
+    selection_artifacts = lr_results.get("selection_artifacts", [])
+    json_results = dict(results)
+    if "lr" in json_results:
+        json_results["lr"] = dict(lr_results)
+        json_results["lr"].pop("selection_artifacts", None)
     results_path = output_dir / "results.json"
-    results_path.write_text(json.dumps(results, indent=2, allow_nan=True))
+    results_path.write_text(json.dumps(json_results, indent=2, allow_nan=True))
+    paths.append(results_path)
 
     row = {"sparsity": results["sparsity"]}
     for name in ("lr", "gcn"):
@@ -510,6 +565,9 @@ def save_results(results: dict[str, Any], output_dir: Path) -> None:
             row[f"{name}_test_f1_std"] = results[name]["test"]["f1"]["std"]
             row[f"{name}_test_balanced_accuracy_mean"] = results[name]["test"]["balanced_accuracy"]["mean"]
             row[f"{name}_test_balanced_accuracy_std"] = results[name]["test"]["balanced_accuracy"]["std"]
+            if "selected_feature_percentage" in results[name]:
+                row[f"{name}_selected_features_pct_mean"] = results[name]["selected_feature_percentage"]["mean"]
+                row[f"{name}_selected_features_pct_std"] = results[name]["selected_feature_percentage"]["std"]
             if "best_epoch" in results[name]["cv"]:
                 row[f"{name}_best_epoch_mean"] = results[name]["cv"]["best_epoch"]["mean"]
                 row[f"{name}_best_epoch_std"] = results[name]["cv"]["best_epoch"]["std"]
@@ -519,8 +577,14 @@ def save_results(results: dict[str, Any], output_dir: Path) -> None:
         writer = csv.DictWriter(handle, fieldnames=row.keys())
         writer.writeheader()
         writer.writerow(row)
+    paths.append(csv_path)
 
-    for path in (results_path, csv_path):
+    for fold_index, artifact in enumerate(selection_artifacts):
+        artifact_path = output_dir / f"lr_selection_fold_{fold_index}.npy"
+        np.save(artifact_path, artifact, allow_pickle=True)
+        paths.append(artifact_path)
+
+    for path in paths:
         if not path.is_file() or path.stat().st_size == 0:
             raise OSError(f"Result file was not written correctly: {path}")
         LOGGER.info("Saved results to %s", path.resolve())
@@ -543,7 +607,7 @@ def main() -> None:
     splits = load_or_create_splits(y, subject_ids, split_file, args.seed)
     results: dict[str, Any] = {"task": args.task, "sparsity": args.sparsity, "seed": args.seed}
     if args.models in ("lr", "both"):
-        results["lr"] = run_logistic_regression(X, y, splits)
+        results["lr"] = run_logistic_regression(X, y, splits, args.lr_l1)
     if args.models in ("gcn", "both"):
         results["gcn"] = run_gcn(dataset, splits, config_grid(Path(args.config) if args.config else None),
                                  args.seed, torch.device("cuda" if torch.cuda.is_available() else "cpu"))
