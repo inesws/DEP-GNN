@@ -501,3 +501,65 @@ class DenseGCN(nn.Module):
             x = F.dropout(x, p=self.dropout, training=self.training)
         logits = self.classifier(global_mean_pool(x, data.batch))
         return F.log_softmax(logits, dim=-1)
+
+
+class DenseGCNv1(nn.Module):
+    """Baseline-style masked GCN with normalization for MoG optimization."""
+
+    def __init__(
+        self,
+        input_dim: int,
+        hidden_dim: int,
+        layers: int,
+        dropout: float,
+        num_class: int,
+    ):
+        super().__init__()
+        if layers < 1:
+            raise ValueError("Number of GCN layers must be at least 1.")
+
+        self.dropout = dropout
+        self.convs = nn.ModuleList(
+            [GCNConv(input_dim, hidden_dim)]
+            + [GCNConv(hidden_dim, hidden_dim) for _ in range(layers - 1)]
+        )
+        self.batch_norms = nn.ModuleList(
+            [BatchNorm1d(hidden_dim) for _ in range(layers)]
+        )
+        self.classifier = nn.Linear(hidden_dim, num_class)
+
+    def forward(self, data, mask) -> torch.Tensor:
+        x = data.x
+        for layer, (conv, batch_norm) in enumerate(
+            zip(self.convs, self.batch_norms)
+        ):
+            x = batch_norm(conv(x, data.edge_index, mask))
+            if layer < len(self.convs) - 1:
+                x = F.relu(x)
+                x = F.dropout(x, p=self.dropout, training=self.training)
+
+        logits = self.classifier(global_mean_pool(x, data.batch))
+        return F.log_softmax(logits, dim=-1)
+
+from torch_geometric.nn import GCNConv as PyGGCNConv
+
+class DenseGCNv2(nn.Module):
+    """Same operator as GCN_baseline; MoG mask applied to |FC| edge weights."""
+    def __init__(self, input_dim, hidden_dim, layers, dropout, num_class):
+        super().__init__()
+        self.dropout = dropout
+        self.convs = nn.ModuleList(
+            [PyGGCNConv(input_dim, hidden_dim)]
+            + [PyGGCNConv(hidden_dim, hidden_dim) for _ in range(layers - 1)])
+        self.classifier = nn.Linear(hidden_dim, num_class)
+
+    def forward(self, data, mask):
+
+        if getattr(data, "edge_attr_fc", None) is None:
+            raise ValueError("DenseGCNv2 needs data.edge_attr_fc (FC edge weights)")
+        w = data.edge_attr_fc.abs().view(-1) * mask.view(-1)   # |FC| x MoG mask
+        x = data.x
+        for conv in self.convs:
+            x = F.relu(conv(x, data.edge_index, w))
+            x = F.dropout(x, p=self.dropout, training=self.training)
+        return F.log_softmax(self.classifier(global_mean_pool(x, data.batch)), dim=-1)

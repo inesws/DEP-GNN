@@ -51,7 +51,7 @@ from sklearn.metrics import (
 # ── Add MoG directory to path ────────────────────────────────────────────
 MOG_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, MOG_DIR)
-from gnn import DenseGCN, GCN, PNA  # noqa: E402  (graph classifiers)
+from gnn import DenseGCN, DenseGCNv1, DenseGCNv2, GCN, PNA  # noqa: E402  (graph classifiers)
 
 # ── Add collab/ to path for MoE dependency ───────────────────────────────
 COLLAB_DIR = os.path.join(MOG_DIR, "collab")
@@ -72,7 +72,7 @@ import random
 # ─────────────────────────────────────────────────────────────────────────────
 class MoG(torch.nn.Module):
     """
-    Mixture of Graphs: MoE sparsification learner + GNN backbone (GCN or PNA).
+    Mixture of Graphs: MoE sparsification learner + GNN backbone.
     """
     def __init__(self, in_dim, out_channels, edge_dim, device, 
                  gnn_type='gcn', num_layers=4, emb_dim=80, drop_ratio=0.5,
@@ -135,6 +135,23 @@ class MoG(torch.nn.Module):
                 hidden_dim=emb_dim,
                 layers=num_layers,
                 dropout=drop_ratio,
+            )
+        elif gnn_type == 'densegcnv1':
+            self.gnn = DenseGCNv1(
+                input_dim=in_dim,
+                hidden_dim=emb_dim,
+                layers=num_layers,
+                dropout=drop_ratio,
+                num_class=out_channels,
+            )
+
+        elif gnn_type == 'densegcnv2':
+            self.gnn = DenseGCNv2(
+                input_dim=in_dim,
+                hidden_dim=emb_dim,
+                layers=num_layers,
+                dropout=drop_ratio,
+                num_class=out_channels,
             )
         elif gnn_type == 'pna':
             if deg is None:
@@ -276,17 +293,17 @@ def parse_args():
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--weight_decay", type=float, default=1e-3)
     parser.add_argument("--lr_decay_factor", type=float, default=0.5)
-    parser.add_argument("--lr_decay_step", type=int, default=50)
+    parser.add_argument("--lr_decay_step", type=int, default=0, help="apply decay factor to the LR every N epochs; set 0 to disable.")
 
     # ── GNN backbone (GCN or PNA) ───────────────────────────────────────
-    parser.add_argument("--gnn_type", type=str, default="gcn",
-                        choices=["densegcn", "gcn", "pna"],
-                        help="GNN backbone type: 'gcn' (default) or 'pna'.")
+    parser.add_argument("--gnn_type", type=str, default="densegcnv2",
+                        choices=["densegcn", "densegcnv1", "densegcnv2", "gcn", "pna"],
+                        help="GNN backbone: densegcn, densegcnv1, densegcnv2, gcn (default), or pna.")
     parser.add_argument("--num_layers", type=int, default=3,
                         help="Number of GNN layers (paper default: 4 for graph classification).")
     parser.add_argument("--emb_dim", type=int, default=128,
                         help="Embedding dimension (paper default: 300 for graph classification).")
-    parser.add_argument("--drop_ratio", type=float, default=0.5,
+    parser.add_argument("--drop_ratio", type=float, default=0.7,
                         help="Dropout ratio in GCN layers.")
     parser.add_argument("--residual", action="store_true", default=False,
                         help="Enable residual connections in GCN layers.")
@@ -309,7 +326,7 @@ def parse_args():
     parser.add_argument("--k_list", nargs="+", type=float,
                         default=[0.20, 0.10, 0.01], #[0.12, 0.08, 0.05]
                         help="Sparsity levels for experts (n sparsity levels per criterion). "
-                             "Values are density levels (% of edges to keep). "
+                             "Values are density levels (%% of edges to keep). "
                              "Default: [0.20, 0.10, 0.01] = 20%%, 10%%, 1%% density. "
                              "Other examples: [0.8, 0.5, 0.4], [0.6, 0.3, 0.2], [0.35, 0.1, 0.1]") 
     parser.add_argument("--lam", type=float, default=1e-2,
@@ -329,7 +346,7 @@ def parse_args():
     # ── Results ──────────────────────────────────────────────────────────
     parser.add_argument(
         "--results_dir", type=str,
-        default="/home/isampaio/Desktop/Ines/DEPGNN/results/",
+        default="/home/isampaio/Desktop/Ines/DEPGNN/results",
         help="Root directory for task and MoG results.",
     )
 
@@ -349,6 +366,8 @@ def train_epoch(model, loader, optimizer, device, use_edge_attr, temp=0.05):
 
     for data in loader:
         data = data.to(device)
+        if data.edge_attr is not None:
+            data.edge_attr_fc = data.edge_attr.float().view(-1).clone()   # FC weights for the backbone
         optimizer.zero_grad()
 
         x = data.x.float()
@@ -408,6 +427,9 @@ def eval_epoch(model, loader, device, use_edge_attr, temp=0.05, threshold=None):
 
     for data in loader:
         data = data.to(device)
+        if data.edge_attr is not None:
+            data.edge_attr_fc = data.edge_attr.float().view(-1).clone()   # FC weights for the backbone
+
         x = data.x.float()
         edge_index = data.edge_index
 
@@ -642,7 +664,7 @@ def main():
         args.results_dir,
         args.task,
         "MoG",
-        f"MoG_{level_tag}",
+        f"MoG_{args.gnn_type}_{level_tag}",
     )
     os.makedirs(mog_results_dir, exist_ok=True)
 
@@ -732,8 +754,8 @@ def main():
                 decay_temp = np.exp(-args.temp_r * epoch)
                 temp = max(0.05, decay_temp)
 
-            # LR decay
-            if epoch % args.lr_decay_step == 0:
+            # LR decay (disabled when lr_decay_step <= 0)
+            if args.lr_decay_step > 0 and epoch % args.lr_decay_step == 0:
                 for pg in optimizer.param_groups:
                     pg["lr"] *= args.lr_decay_factor
 
