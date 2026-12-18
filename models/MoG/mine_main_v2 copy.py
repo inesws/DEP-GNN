@@ -390,14 +390,39 @@ def train_epoch(model, loader, optimizer, device, use_edge_attr, temp=0.05):
             edge_attr=edge_attr, training=True,
         )
 
+        # ---- DEBUG: find the first non-finite value -----------------------
+        def _bad(t): return not torch.isfinite(t).all()
+
+        if _bad(mask) or _bad(add_loss):
+            raise RuntimeError(
+                f"[debug] learner: mask nan={torch.isnan(mask).sum().item()} "
+                f"inf={torch.isinf(mask).sum().item()} min={mask.min().item()} "
+                f"max={mask.max().item()} | add_loss={add_loss.item()} | temp={temp}")
+        if (mask < 0).any():
+            print(f"  [debug] negative mask values: min {mask.min().item():.4g}")
+        # -------------------------------------------------------------------
+
         # Update data.edge_attr with the consistent edge_attr (important for PNA!)
         data.edge_attr = edge_attr
         
         # GNN forward
         out = model.gnn(data, mask)
+        
+        # -------------------------------------------------------------------
+        if _bad(out):
+            raise RuntimeError("[debug] GNN output non-finite while mask was finite")
+        # -------------------------------------------------------------------
 
         loss = F.nll_loss(out, data.y.view(-1)) + add_loss * 1e-1
         loss.backward()
+        
+        # -------------------------------------------------------------------
+        bad_grads = [n for n, p in model.named_parameters()
+                     if p.grad is not None and _bad(p.grad)]
+        if bad_grads:
+            raise RuntimeError(f"[debug] non-finite gradients in: {bad_grads[:5]}")
+        # -------------------------------------------------------------------
+
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
@@ -445,8 +470,8 @@ def eval_epoch(model, loader, device, use_edge_attr, temp=0.05, threshold=None):
         model.learner.topo_val = None
         mask, add_loss = model.learner(
             x=x, edge_index=edge_index, temp=temp,
-            edge_attr=edge_attr, training=False,
-        )
+            edge_attr=edge_attr, training=True,
+        ) # we keep training=True to get the gumbel softmax sampling for evaluation as in the original MoG code, but we don't update the weights
 
         # Update data.edge_attr with the consistent edge_attr (important for PNA!)
         data.edge_attr = edge_attr
@@ -697,6 +722,8 @@ def main():
         print(f"  degree computed: {len(mog_args['deg'])} unique values\n")
 
     for fold in range(num_folds):
+        setup_seed(args.seed + fold)
+
         print(f"{'='*60}")
         print(f"Fold {fold + 1}/{num_folds}")
         print(f"{'='*60}")
